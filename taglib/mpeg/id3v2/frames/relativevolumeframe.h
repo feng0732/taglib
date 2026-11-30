@@ -122,7 +122,12 @@ namespace TagLib {
       String toString() const override;
 
       /*!
-       * Returns a list of channels with information currently in the frame.
+       * Returns a list of channels with information currently in the frame,
+       * in the order in which they appear in the frame.
+       *
+       * Channel types that are not covered by the ChannelType enumeration
+       * are reported as Other.  Their original channel type byte is kept
+       * internally and will be preserved when the frame is rendered again.
        */
       List<ChannelType> channels() const;
 
@@ -173,7 +178,9 @@ namespace TagLib {
        *
        * \note Because this is actually stored internally as an "index" to this
        * value the value set by this method may not be identical to the one
-       * returned by volumeAdjustment().
+       * returned by volumeAdjustment().  The index is rounded to the nearest
+       * representable value; adjustments outside the range of the 16-bit
+       * signed index (about -64 to 64 decibels) are clipped.
        *
        * \see setVolumeAdjustment()
        * \see volumeAdjustmentIndex()
@@ -210,6 +217,26 @@ namespace TagLib {
        * adjustment should apply.
        */
       void setIdentification(const String &s);
+
+      /*!
+       * Relative volume adjustment frames each have a unique identification.
+       * This searches for a relative volume adjustment frame with the
+       * identification \a s in \a tag and returns a pointer to it.  If no
+       * frame is found that matches the given identification, null is
+       * returned.
+       *
+       * This can be used to edit the volume adjustment of a specific
+       * channel of a specific configuration, for example:
+       *
+       * \code
+       * if(auto *frame = TagLib::ID3v2::RelativeVolumeFrame::findByIdentification(tag, "mix")) {
+       *   frame->setVolumeAdjustment(-3.0F, TagLib::ID3v2::RelativeVolumeFrame::FrontLeft);
+       * }
+       * \endcode
+       *
+       * \see identification()
+       */
+      static RelativeVolumeFrame *findByIdentification(const Tag *tag, const String &s);
 
     protected:
       void parseFields(const ByteVector &data) override;

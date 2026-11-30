@@ -94,6 +94,10 @@ class TestID3v2 : public CppUnit::TestFixture
   CPPUNIT_TEST(testPOPMFromFile);
   CPPUNIT_TEST(testParseRelativeVolumeFrame);
   CPPUNIT_TEST(testRenderRelativeVolumeFrame);
+  CPPUNIT_TEST(testParseRelativeVolumeFrameUnknownChannel);
+  CPPUNIT_TEST(testRelativeVolumeFrameEditChannel);
+  CPPUNIT_TEST(testRelativeVolumeFrameFindByIdentification);
+  CPPUNIT_TEST(testRelativeVolumeFrameVolumeAdjustmentPrecision);
   CPPUNIT_TEST(testParseUniqueFileIdentifierFrame);
   CPPUNIT_TEST(testParseEmptyUniqueFileIdentifierFrame);
   CPPUNIT_TEST(testRenderUniqueFileIdentifierFrame);
@@ -525,6 +529,145 @@ public:
                  "\x08"
                  "\x45", 21),
       f.render());
+  }
+
+  // A channel type byte not covered by the ChannelType enumeration is
+  // reported as Other, but keeps its identity when the frame is rendered
+  // again.
+  void testParseRelativeVolumeFrameUnknownChannel()
+  {
+    const ByteVector data(
+      "RVA2"              // Frame ID
+      "\x00\x00\x00\x0B"  // Frame size
+      "\x00\x00"          // Frame flags
+      "ident\x00"         // Identification
+      "\x42"              // Type of channel (unknown to TagLib)
+      "\x00\x0F"          // Volume adjustment
+      "\x08"              // Bits representing peak
+      "\x45", 21);        // Peak volume
+    ID3v2::RelativeVolumeFrame f(data);
+    CPPUNIT_ASSERT_EQUAL(String("ident"), f.identification());
+    const List<ID3v2::RelativeVolumeFrame::ChannelType> channels = f.channels();
+    CPPUNIT_ASSERT_EQUAL(1U, channels.size());
+    CPPUNIT_ASSERT_EQUAL(ID3v2::RelativeVolumeFrame::Other, channels[0]);
+    CPPUNIT_ASSERT_EQUAL(static_cast<short>(15),
+                         f.volumeAdjustmentIndex(ID3v2::RelativeVolumeFrame::Other));
+    CPPUNIT_ASSERT_EQUAL(ByteVector("\x45"),
+                         f.peakVolume(ID3v2::RelativeVolumeFrame::Other).peakVolume);
+    // The original channel type byte is preserved when rendering.
+    CPPUNIT_ASSERT_EQUAL(data, f.render());
+  }
+
+  // Editing one channel of a configuration leaves the other channels,
+  // including ones with a channel type unknown to the library, untouched.
+  void testRelativeVolumeFrameEditChannel()
+  {
+    ID3v2::RelativeVolumeFrame f(
+      ByteVector("RVA2"
+                 "\x00\x00\x00\x16"  // Frame size
+                 "\x00\x00"          // Frame flags
+                 "ident\x00"         // Identification
+                 "\x02"              // Front right
+                 "\x00\x0F"          // Volume adjustment
+                 "\x08"              // Bits representing peak
+                 "\x45"              // Peak volume
+                 "\x7F"              // Type of channel (unknown to TagLib)
+                 "\xFF\x01"          // Volume adjustment
+                 "\x04"              // Bits representing peak
+                 "\x0A"              // Peak volume
+                 "\x08"              // Subwoofer
+                 "\x01\x00"          // Volume adjustment
+                 "\x10"              // Bits representing peak
+                 "\x12\x34", 32));   // Peak volume
+    const List<ID3v2::RelativeVolumeFrame::ChannelType> channels = f.channels();
+    CPPUNIT_ASSERT_EQUAL(3U, channels.size());
+    CPPUNIT_ASSERT_EQUAL(ID3v2::RelativeVolumeFrame::FrontRight, channels[0]);
+    CPPUNIT_ASSERT_EQUAL(ID3v2::RelativeVolumeFrame::Other, channels[1]);
+    CPPUNIT_ASSERT_EQUAL(ID3v2::RelativeVolumeFrame::Subwoofer, channels[2]);
+
+    f.setVolumeAdjustmentIndex(-256, ID3v2::RelativeVolumeFrame::FrontRight);
+    ID3v2::RelativeVolumeFrame::PeakVolume peakVolume;
+    peakVolume.bitsRepresentingPeak = 8;
+    peakVolume.peakVolume = ByteVector("\xC0", 1);
+    f.setPeakVolume(peakVolume, ID3v2::RelativeVolumeFrame::FrontRight);
+
+    // The channel that was not edited keeps its original data.
+    CPPUNIT_ASSERT_EQUAL(static_cast<short>(-255),
+                         f.volumeAdjustmentIndex(ID3v2::RelativeVolumeFrame::Other));
+    CPPUNIT_ASSERT_EQUAL(static_cast<short>(256),
+                         f.volumeAdjustmentIndex(ID3v2::RelativeVolumeFrame::Subwoofer));
+
+    CPPUNIT_ASSERT_EQUAL(
+      ByteVector("RVA2"
+                 "\x00\x00\x00\x16"
+                 "\x00\x00"
+                 "ident\x00"
+                 "\x02"              // Front right (edited)
+                 "\xFF\x00"
+                 "\x08"
+                 "\xC0"
+                 "\x7F"              // Unknown channel (unchanged)
+                 "\xFF\x01"
+                 "\x04"
+                 "\x0A"
+                 "\x08"              // Subwoofer (unchanged)
+                 "\x01\x00"
+                 "\x10"
+                 "\x12\x34", 32),
+      f.render());
+  }
+
+  void testRelativeVolumeFrameFindByIdentification()
+  {
+    ID3v2::Tag tag;
+
+    auto *mixA = new ID3v2::RelativeVolumeFrame();
+    mixA->setIdentification("mixA");
+    mixA->setVolumeAdjustmentIndex(100, ID3v2::RelativeVolumeFrame::MasterVolume);
+    tag.addFrame(mixA);
+
+    auto *mixB = new ID3v2::RelativeVolumeFrame();
+    mixB->setIdentification("mixB");
+    mixB->setVolumeAdjustmentIndex(200, ID3v2::RelativeVolumeFrame::FrontLeft);
+    tag.addFrame(mixB);
+
+    auto *found = ID3v2::RelativeVolumeFrame::findByIdentification(&tag, "mixB");
+    CPPUNIT_ASSERT(found == mixB);
+    CPPUNIT_ASSERT_EQUAL(static_cast<short>(200),
+                         found->volumeAdjustmentIndex(ID3v2::RelativeVolumeFrame::FrontLeft));
+
+    // Edit a channel of the configuration found by its identification.
+    found->setVolumeAdjustmentIndex(-300, ID3v2::RelativeVolumeFrame::FrontLeft);
+    CPPUNIT_ASSERT_EQUAL(static_cast<short>(-300),
+                         mixB->volumeAdjustmentIndex(ID3v2::RelativeVolumeFrame::FrontLeft));
+
+    // The other configuration is not affected.
+    CPPUNIT_ASSERT_EQUAL(static_cast<short>(100),
+                         mixA->volumeAdjustmentIndex(ID3v2::RelativeVolumeFrame::MasterVolume));
+
+    CPPUNIT_ASSERT(ID3v2::RelativeVolumeFrame::findByIdentification(&tag, "mixC") == nullptr);
+  }
+
+  void testRelativeVolumeFrameVolumeAdjustmentPrecision()
+  {
+    ID3v2::RelativeVolumeFrame f;
+
+    // The index is rounded to the value closest to the requested
+    // adjustment, not truncated towards zero.
+    f.setVolumeAdjustment(1.6F / 512.0F, ID3v2::RelativeVolumeFrame::MasterVolume);
+    CPPUNIT_ASSERT_EQUAL(static_cast<short>(2),
+                         f.volumeAdjustmentIndex(ID3v2::RelativeVolumeFrame::MasterVolume));
+    f.setVolumeAdjustment(-1.6F / 512.0F, ID3v2::RelativeVolumeFrame::MasterVolume);
+    CPPUNIT_ASSERT_EQUAL(static_cast<short>(-2),
+                         f.volumeAdjustmentIndex(ID3v2::RelativeVolumeFrame::MasterVolume));
+
+    // Adjustments outside the range of the 16-bit signed index are clipped.
+    f.setVolumeAdjustment(1000.0F, ID3v2::RelativeVolumeFrame::MasterVolume);
+    CPPUNIT_ASSERT_EQUAL(static_cast<short>(32767),
+                         f.volumeAdjustmentIndex(ID3v2::RelativeVolumeFrame::MasterVolume));
+    f.setVolumeAdjustment(-1000.0F, ID3v2::RelativeVolumeFrame::MasterVolume);
+    CPPUNIT_ASSERT_EQUAL(static_cast<short>(-32768),
+                         f.volumeAdjustmentIndex(ID3v2::RelativeVolumeFrame::MasterVolume));
   }
 
   void testParseUniqueFileIdentifierFrame()

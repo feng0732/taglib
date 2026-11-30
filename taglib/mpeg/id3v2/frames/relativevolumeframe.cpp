@@ -25,9 +25,11 @@
 
 #include "relativevolumeframe.h"
 
+#include <cmath>
+#include <limits>
 #include <utility>
 
-#include "tmap.h"
+#include "id3v2tag.h"
 
 using namespace TagLib;
 using namespace ID3v2;
@@ -41,19 +43,23 @@ namespace
    * The byte comes from the file, and the range of the enumeration is only
    * 0..15, so the value cannot simply be cast.
    */
-  RelativeVolumeFrame::ChannelType channelTypeFromByte(char c)
+  RelativeVolumeFrame::ChannelType channelTypeFromByte(unsigned char c)
   {
-    if(const auto value = static_cast<unsigned char>(c);
-       value <= RelativeVolumeFrame::Subwoofer)
-      return static_cast<RelativeVolumeFrame::ChannelType>(value);
+    if(c <= RelativeVolumeFrame::Subwoofer)
+      return static_cast<RelativeVolumeFrame::ChannelType>(c);
 
     return RelativeVolumeFrame::Other;
   }
 } // namespace
 
+// The relevant values of one channel.  The channel type is kept as the
+// byte found in the file so that channel types not covered by the
+// ChannelType enumeration do not lose their identity when the frame is
+// rendered again.
+
 struct ChannelData
 {
-  RelativeVolumeFrame::ChannelType channelType { RelativeVolumeFrame::Other };
+  unsigned char channelType { 0 };
   short volumeAdjustment { 0 };
   RelativeVolumeFrame::PeakVolume peakVolume;
 };
@@ -61,8 +67,48 @@ struct ChannelData
 class RelativeVolumeFrame::RelativeVolumeFramePrivate
 {
 public:
+  /*!
+   * Returns the data of the last channel matching \a type, or null if
+   * there is no such channel.  If a file contains multiple records for
+   * the same channel, the last one is the effective one.
+   */
+  ChannelData *findChannel(RelativeVolumeFrame::ChannelType type)
+  {
+    ChannelData *result = nullptr;
+    for(auto &channel : channels) {
+      if(channelTypeFromByte(channel.channelType) == type)
+        result = &channel;
+    }
+    return result;
+  }
+
+  const ChannelData *findChannel(RelativeVolumeFrame::ChannelType type) const
+  {
+    const ChannelData *result = nullptr;
+    for(const auto &channel : channels) {
+      if(channelTypeFromByte(channel.channelType) == type)
+        result = &channel;
+    }
+    return result;
+  }
+
+  /*!
+   * Returns the data of the channel matching \a type, appending a new
+   * channel if there is none yet.
+   */
+  ChannelData &channel(RelativeVolumeFrame::ChannelType type)
+  {
+    if(ChannelData *found = findChannel(type))
+      return *found;
+
+    ChannelData newChannel;
+    newChannel.channelType = static_cast<unsigned char>(type);
+    channels.append(newChannel);
+    return channels.back();
+  }
+
   String identification;
-  Map<ChannelType, ChannelData> channels;
+  List<ChannelData> channels;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -93,40 +139,60 @@ List<RelativeVolumeFrame::ChannelType> RelativeVolumeFrame::channels() const
 {
   List<ChannelType> l;
 
-  for(const auto &[type, channel] : std::as_const(d->channels))
-    l.append(type);
+  for(const auto &channel : std::as_const(d->channels))
+    l.append(channelTypeFromByte(channel.channelType));
 
   return l;
 }
 
 short RelativeVolumeFrame::volumeAdjustmentIndex(ChannelType type) const
 {
-  return d->channels.contains(type) ? d->channels[type].volumeAdjustment : 0;
+  const ChannelData *channel = d->findChannel(type);
+  return channel ? channel->volumeAdjustment : 0;
 }
 
 void RelativeVolumeFrame::setVolumeAdjustmentIndex(short index, ChannelType type)
 {
-  d->channels[type].volumeAdjustment = index;
+  d->channel(type).volumeAdjustment = index;
 }
 
 float RelativeVolumeFrame::volumeAdjustment(ChannelType type) const
 {
-  return d->channels.contains(type) ? static_cast<float>(d->channels[type].volumeAdjustment) / static_cast<float>(512) : 0;
+  const ChannelData *channel = d->findChannel(type);
+  return channel ? static_cast<float>(channel->volumeAdjustment) / 512.0F : 0.0F;
 }
 
 void RelativeVolumeFrame::setVolumeAdjustment(float adjustment, ChannelType type)
 {
-  d->channels[type].volumeAdjustment = static_cast<short>(adjustment * static_cast<float>(512));
+  // Round the adjustment to the nearest index so that the stored value
+  // expresses the requested adjustment as closely as possible, and clip
+  // it to the range of the 16-bit signed index.  Values that cannot be
+  // expressed at all (e.g. NaN) result in an index of 0.
+
+  constexpr long minIndex = std::numeric_limits<short>::min();
+  constexpr long maxIndex = std::numeric_limits<short>::max();
+
+  const float scaled = adjustment * 512.0F;
+  long index = 0;
+  if(scaled <= static_cast<float>(minIndex))
+    index = minIndex;
+  else if(scaled >= static_cast<float>(maxIndex))
+    index = maxIndex;
+  else if(!std::isnan(scaled))
+    index = std::lround(scaled);
+
+  d->channel(type).volumeAdjustment = static_cast<short>(index);
 }
 
 RelativeVolumeFrame::PeakVolume RelativeVolumeFrame::peakVolume(ChannelType type) const
 {
-  return d->channels.contains(type) ? d->channels[type].peakVolume : PeakVolume();
+  const ChannelData *channel = d->findChannel(type);
+  return channel ? channel->peakVolume : PeakVolume();
 }
 
 void RelativeVolumeFrame::setPeakVolume(const PeakVolume &peak, ChannelType type)
 {
-  d->channels[type].peakVolume = peak;
+  d->channel(type).peakVolume = peak;
 }
 
 String RelativeVolumeFrame::identification() const
@@ -139,6 +205,20 @@ void RelativeVolumeFrame::setIdentification(const String &s)
   d->identification = s;
 }
 
+RelativeVolumeFrame *RelativeVolumeFrame::findByIdentification(const ID3v2::Tag *tag, const String &s) // static
+{
+  if(!tag)
+    return nullptr;
+
+  for(const auto &frame : std::as_const(tag->frameList("RVA2"))) {
+    if(auto relativeVolumeFrame = dynamic_cast<RelativeVolumeFrame *>(frame);
+       relativeVolumeFrame && relativeVolumeFrame->identification() == s)
+      return relativeVolumeFrame;
+  }
+
+  return nullptr;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // protected members
 ////////////////////////////////////////////////////////////////////////////////
@@ -148,14 +228,15 @@ void RelativeVolumeFrame::parseFields(const ByteVector &data)
   int pos = 0;
   d->identification = readStringField(data, String::Latin1, &pos);
 
-  // Each channel is at least 4 bytes.
+  // Each channel is at least 4 bytes.  Trailing bytes that do not make up
+  // a complete channel record are ignored.
 
   while(pos <= static_cast<int>(data.size()) - 4) {
 
-    auto type = channelTypeFromByte(data[pos]);
-    pos += 1;
+    ChannelData channel;
 
-    ChannelData &channel = d->channels[type];
+    channel.channelType = static_cast<unsigned char>(data[pos]);
+    pos += 1;
 
     channel.volumeAdjustment = data.toShort(static_cast<unsigned int>(pos));
     pos += 2;
@@ -163,9 +244,14 @@ void RelativeVolumeFrame::parseFields(const ByteVector &data)
     channel.peakVolume.bitsRepresentingPeak = data[pos];
     pos += 1;
 
+    // If the peak volume bits are incomplete, the remaining bytes are
+    // kept as they are, so that rendering the frame reproduces them.
+
     const int bytes = (channel.peakVolume.bitsRepresentingPeak + 7) / 8;
     channel.peakVolume.peakVolume = data.mid(pos, bytes);
     pos += bytes;
+
+    d->channels.append(channel);
   }
 }
 
@@ -176,8 +262,8 @@ ByteVector RelativeVolumeFrame::renderFields() const
   data.append(d->identification.data(String::Latin1));
   data.append(textDelimiter(String::Latin1));
 
-  for(const auto &[type, channel] : std::as_const(d->channels)) {
-    data.append(static_cast<char>(type));
+  for(const auto &channel : std::as_const(d->channels)) {
+    data.append(static_cast<char>(channel.channelType));
     data.append(ByteVector::fromShort(channel.volumeAdjustment));
     data.append(static_cast<char>(channel.peakVolume.bitsRepresentingPeak));
     data.append(channel.peakVolume.peakVolume);
