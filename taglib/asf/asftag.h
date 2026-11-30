@@ -182,8 +182,34 @@ namespace TagLib {
       /*!
        * \return The list of values for the key \a name, or an empty list if no
        * values have been set.
+       *
+       * Attributes sharing the same \a name can belong to different streams and
+       * languages; this overload returns all of them regardless of their stream
+       * and language.  Use the overload taking a stream number and a language
+       * index to select a specific descriptor.
        */
       AttributeList attribute(const String &name) const;
+
+      /*!
+       * Selects descriptors by name, stream number and language.
+       *
+       * In ASF a single attribute name may occur more than once: every
+       * occurrence is associated with a stream number and a language index.
+       * A \a stream of 0 selects the file-wide (global) descriptor, i.e. one
+       * that is not tied to any audio stream; a non-zero \a stream selects the
+       * descriptor belonging to that audio stream.  \a language is the ASF
+       * language list index; 0 means the default language / no specific
+       * language.  The existing attribute(const String &) overload ignores
+       * these coordinates and returns every descriptor carrying \a name.
+       *
+       * \return The attributes named \a name whose stream number equals
+       * \a stream and whose language index equals \a language.  The returned
+       * objects keep their original value type (see
+       * Attribute::AttributeTypes) and their stream/language association.
+       * An empty list is returned if nothing matches; nothing is modified.
+       */
+      AttributeList attribute(const String &name, int stream,
+                              int language) const;
 
       /*!
        * Sets the \a name attribute to the value of \a attribute. If an attribute
@@ -195,6 +221,45 @@ namespace TagLib {
        * Sets multiple \a values to the key \a name.
        */
       void setAttribute(const String &name, const AttributeList &values);
+
+      /*!
+       * Replaces one specific descriptor without touching any other version.
+       *
+       * The descriptor to replace is identified by the triple
+       * (\a name, \a stream, \a language), using the same coordinate meaning as
+       * attribute(const String &, int, int) const.  \a attribute supplies the
+       * new value; its value type (Attribute::AttributeTypes) is written
+       * unchanged, and its stream number and language index are set to
+       * \a stream and \a language so the replacement stays associated with the
+       * same audio stream and language.  Descriptors sharing \a name but
+       * belonging to other streams or languages, as well as all other
+       * attributes, are left untouched.
+       *
+       * \return \c true if exactly one descriptor matched and was replaced.
+       * If no descriptor matches, or the coordinates do not identify a unique
+       * descriptor, the tag is not modified at all and \c false is returned;
+       * the number, contents and value types of all other descriptors remain
+       * unchanged.
+       */
+      bool setAttribute(const String &name, int stream, int language,
+                        const Attribute &attribute);
+
+      /*!
+       * Removes the single descriptor identified by (\a name, \a stream,
+       * \a language).
+       *
+       * The coordinate meaning is the same as in
+       * attribute(const String &, int, int) const: a \a stream of 0 denotes
+       * the file-wide (global) descriptor rather than a descriptor of a
+       * particular audio stream, and \a language is the ASF language list
+       * index.  Only the uniquely matching descriptor is removed; every other
+       * descriptor of the same name and all unrelated attributes are kept.
+       *
+       * \return \c true if exactly one descriptor matched and was removed.
+       * If there is no such descriptor, or the coordinates are ambiguous, the
+       * tag is left unchanged and \c false is returned.
+       */
+      bool removeItem(const String &name, int stream, int language);
 
       /*!
        * Sets the \a name attribute to the value of \a attribute. If an attribute

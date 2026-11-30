@@ -207,6 +207,12 @@ String ASF::Attribute::parse(ASF::File &file, int kind)
     break;
 
   case BoolType:
+    // A boolean is stored as a DWORD in the extended content description
+    // object (kind 0) but as a WORD in the metadata and metadata library
+    // objects; render() writes them the same way, so the parser has to
+    // distinguish the two layouts as well.  Reading the wrong width leaves
+    // the stream position inside the following descriptor and corrupts the
+    // remaining attributes of the object.
     if(kind == 0) {
       d->numericValue = readDWORD(&file) != 0;
     }

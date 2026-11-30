@@ -57,6 +57,10 @@ class TestASF : public CppUnit::TestFixture
   CPPUNIT_TEST(testRating);
   CPPUNIT_TEST(testRatingWma);
   CPPUNIT_TEST(testCaseInsensitiveAttributeNames);
+  CPPUNIT_TEST(testSaveBoolInMetadataObjects);
+  CPPUNIT_TEST(testAttributeByStreamAndLanguage);
+  CPPUNIT_TEST(testSetAttributeByStreamAndLanguage);
+  CPPUNIT_TEST(testRemoveItemByStreamAndLanguage);
   CPPUNIT_TEST(testRepeatedSave);
   CPPUNIT_TEST_SUITE_END();
 
@@ -717,6 +721,266 @@ public:
         f.tag()->attribute("replaygain_track_gain").front().toString());
       tags = f.properties();
       CPPUNIT_ASSERT_EQUAL(StringList("-7.00 dB"), tags["REPLAYGAIN_TRACK_GAIN"]);
+    }
+  }
+
+  void testSaveBoolInMetadataObjects()
+  {
+    // A boolean is a DWORD in the extended content description object but a
+    // WORD in the metadata and metadata library objects.  Place booleans in
+    // the latter two (by giving them a stream number and/or a language) and
+    // make sure they round-trip without corrupting the following
+    // descriptors.
+    ScopedFileCopy copy("silence-1", ".wma");
+    string newname = copy.fileName();
+
+    {
+      ASF::File f(newname.c_str());
+      ASF::Tag *tag = f.tag();
+
+      ASF::Attribute boolInMetadata(true);
+      boolInMetadata.setStream(1);                       // -> metadata object
+      tag->setAttribute("WM/BoolStream", boolInMetadata);
+
+      ASF::Attribute boolInLibrary(false);
+      boolInLibrary.setStream(1);
+      boolInLibrary.setLanguage(3);                     // -> metadata library
+      tag->setAttribute("WM/BoolLanguage", boolInLibrary);
+
+      // Descriptors following the booleans must survive the round-trip.
+      ASF::Attribute afterBool(String("after the booleans"));
+      afterBool.setStream(1);
+      afterBool.setLanguage(3);
+      tag->setAttribute("WM/AfterBool", afterBool);
+
+      f.save();
+    }
+    {
+      ASF::File f(newname.c_str());
+      const ASF::Tag *tag = f.tag();
+
+      ASF::AttributeList a = tag->attribute("WM/BoolStream", 1, 0);
+      CPPUNIT_ASSERT_EQUAL(1u, a.size());
+      CPPUNIT_ASSERT_EQUAL(ASF::Attribute::BoolType, a.front().type());
+      CPPUNIT_ASSERT_EQUAL(static_cast<unsigned short>(1), a.front().toBool());
+
+      ASF::AttributeList b = tag->attribute("WM/BoolLanguage", 1, 3);
+      CPPUNIT_ASSERT_EQUAL(1u, b.size());
+      CPPUNIT_ASSERT_EQUAL(ASF::Attribute::BoolType, b.front().type());
+      CPPUNIT_ASSERT_EQUAL(static_cast<unsigned short>(0), b.front().toBool());
+
+      ASF::AttributeList c = tag->attribute("WM/AfterBool", 1, 3);
+      CPPUNIT_ASSERT_EQUAL(1u, c.size());
+      CPPUNIT_ASSERT_EQUAL(ASF::Attribute::UnicodeType, c.front().type());
+      CPPUNIT_ASSERT_EQUAL(String("after the booleans"), c.front().toString());
+    }
+  }
+
+  void testAttributeByStreamAndLanguage()
+  {
+    ScopedFileCopy copy("silence-1", ".wma");
+
+    {
+      ASF::File f(copy.fileName().c_str());
+      ASF::Tag *tag = f.tag();
+
+      // One name with three descriptors on different streams/languages plus
+      // an unrelated attribute that must never be affected.
+      ASF::Attribute global(String("global value"));         // stream 0, lang 0
+      ASF::Attribute stream1(String("stream value"));
+      stream1.setStream(1);                                  // stream 1, lang 0
+      ASF::Attribute stream1Lang2(String("localized value"));
+      stream1Lang2.setStream(1);
+      stream1Lang2.setLanguage(2);
+      tag->setAttribute("WM/Title", ASF::AttributeList()
+        .append(global).append(stream1).append(stream1Lang2));
+      tag->setAttribute("WM/Other", String("untouched"));
+      f.save();
+    }
+    {
+      const ASF::File f(copy.fileName().c_str());
+      const ASF::Tag *tag = f.tag();
+
+      // The name-based accessor still returns every descriptor, keeping the
+      // existing behavior and each descriptor's original type.
+      const ASF::AttributeList all = tag->attribute("WM/Title");
+      CPPUNIT_ASSERT_EQUAL(3u, all.size());
+      for(const auto &a : all)
+        CPPUNIT_ASSERT_EQUAL(ASF::Attribute::UnicodeType, a.type());
+
+      // stream == 0 means the file-wide (global) descriptor.
+      ASF::AttributeList selected = tag->attribute("WM/Title", 0, 0);
+      CPPUNIT_ASSERT_EQUAL(1u, selected.size());
+      CPPUNIT_ASSERT_EQUAL(String("global value"), selected.front().toString());
+      CPPUNIT_ASSERT_EQUAL(0, selected.front().stream());
+      CPPUNIT_ASSERT_EQUAL(0, selected.front().language());
+
+      // Non-zero stream selects the descriptor of that audio stream.
+      selected = tag->attribute("WM/Title", 1, 0);
+      CPPUNIT_ASSERT_EQUAL(1u, selected.size());
+      CPPUNIT_ASSERT_EQUAL(String("stream value"), selected.front().toString());
+      CPPUNIT_ASSERT_EQUAL(1, selected.front().stream());
+      CPPUNIT_ASSERT_EQUAL(0, selected.front().language());
+
+      // The language index further distinguishes descriptors of one stream.
+      selected = tag->attribute("WM/Title", 1, 2);
+      CPPUNIT_ASSERT_EQUAL(1u, selected.size());
+      CPPUNIT_ASSERT_EQUAL(String("localized value"), selected.front().toString());
+      CPPUNIT_ASSERT_EQUAL(1, selected.front().stream());
+      CPPUNIT_ASSERT_EQUAL(2, selected.front().language());
+
+      // Nothing matches: an empty list and no modification.
+      CPPUNIT_ASSERT(tag->attribute("WM/Title", 2, 0).isEmpty());
+      CPPUNIT_ASSERT(tag->attribute("WM/Title", 1, 1).isEmpty());
+      CPPUNIT_ASSERT(tag->attribute("WM/Missing", 0, 0).isEmpty());
+      CPPUNIT_ASSERT(tag->attribute("WM/Title", -1, 0).isEmpty());
+
+      // Unrelated attributes are unchanged.
+      CPPUNIT_ASSERT_EQUAL(String("untouched"),
+                           tag->attribute("WM/Other").front().toString());
+    }
+  }
+
+  void testSetAttributeByStreamAndLanguage()
+  {
+    ScopedFileCopy copy("silence-1", ".wma");
+
+    {
+      ASF::File f(copy.fileName().c_str());
+      ASF::Tag *tag = f.tag();
+
+      ASF::Attribute global(String("global value"));
+      ASF::Attribute stream1(String("stream value"));
+      stream1.setStream(1);
+      ASF::Attribute stream1Lang2(String("localized value"));
+      stream1Lang2.setStream(1);
+      stream1Lang2.setLanguage(2);
+      tag->setAttribute("WM/Title", ASF::AttributeList()
+        .append(global).append(stream1).append(stream1Lang2));
+      tag->setAttribute("WM/Other", String("untouched"));
+
+      // Replace only the localized descriptor of stream 1, with a different
+      // value type to prove the original type of the others is preserved.
+      CPPUNIT_ASSERT(tag->setAttribute(
+        "WM/Title", 1, 2, ASF::Attribute(42U)));
+
+      const ASF::AttributeList list = tag->attribute("WM/Title");
+      CPPUNIT_ASSERT_EQUAL(3u, list.size());
+      CPPUNIT_ASSERT_EQUAL(String("global value"), list[0].toString());
+      CPPUNIT_ASSERT_EQUAL(0, list[0].stream());
+      CPPUNIT_ASSERT_EQUAL(0, list[0].language());
+      CPPUNIT_ASSERT_EQUAL(String("stream value"), list[1].toString());
+      CPPUNIT_ASSERT_EQUAL(1, list[1].stream());
+      CPPUNIT_ASSERT_EQUAL(0, list[1].language());
+      CPPUNIT_ASSERT_EQUAL(ASF::Attribute::DWordType, list[2].type());
+      CPPUNIT_ASSERT_EQUAL(42U, list[2].toUInt());
+      // The replacement stays associated with the same stream and language.
+      CPPUNIT_ASSERT_EQUAL(1, list[2].stream());
+      CPPUNIT_ASSERT_EQUAL(2, list[2].language());
+      CPPUNIT_ASSERT_EQUAL(String("untouched"),
+                           tag->attribute("WM/Other").front().toString());
+
+      // Failed selections change nothing.
+      CPPUNIT_ASSERT(!tag->setAttribute("WM/Title", 2, 0, String("x")));
+      CPPUNIT_ASSERT(!tag->setAttribute("WM/Missing", 0, 0, String("x")));
+      CPPUNIT_ASSERT(!tag->setAttribute("WM/Title", -1, 0, String("x")));
+      CPPUNIT_ASSERT_EQUAL(3u, tag->attribute("WM/Title").size());
+
+      // Coordinates that match more than one descriptor are ambiguous: the
+      // call fails and the tag is left untouched.
+      ASF::Attribute duplicate(String("another global"));
+      tag->addAttribute("WM/Title", duplicate);
+      CPPUNIT_ASSERT(!tag->setAttribute("WM/Title", 0, 0, String("changed")));
+      CPPUNIT_ASSERT_EQUAL(String("global value"),
+                           tag->attribute("WM/Title", 0, 0).front().toString());
+
+      // Discard the extra descriptor again so the saved file keeps the
+      // well-defined three-descriptor state.
+      ASF::AttributeList &allAttrs = tag->attributeListMap()["WM/Title"];
+      allAttrs.erase(--allAttrs.end());
+      CPPUNIT_ASSERT_EQUAL(3u, tag->attribute("WM/Title").size());
+
+      f.save();
+    }
+    {
+      // The edited descriptor keeps its stream/language association and its
+      // new type after the round-trip; the other versions are preserved.
+      const ASF::File f(copy.fileName().c_str());
+      const ASF::Tag *tag = f.tag();
+
+      CPPUNIT_ASSERT_EQUAL(3u, tag->attribute("WM/Title").size());
+      const ASF::AttributeList edited = tag->attribute("WM/Title", 1, 2);
+      CPPUNIT_ASSERT_EQUAL(1u, edited.size());
+      CPPUNIT_ASSERT_EQUAL(ASF::Attribute::DWordType, edited.front().type());
+      CPPUNIT_ASSERT_EQUAL(42U, edited.front().toUInt());
+      CPPUNIT_ASSERT_EQUAL(String("global value"),
+                           tag->attribute("WM/Title", 0, 0).front().toString());
+      CPPUNIT_ASSERT_EQUAL(String("stream value"),
+                           tag->attribute("WM/Title", 1, 0).front().toString());
+      CPPUNIT_ASSERT_EQUAL(String("untouched"),
+                           tag->attribute("WM/Other").front().toString());
+    }
+  }
+
+  void testRemoveItemByStreamAndLanguage()
+  {
+    ScopedFileCopy copy("silence-1", ".wma");
+
+    {
+      ASF::File f(copy.fileName().c_str());
+      ASF::Tag *tag = f.tag();
+
+      ASF::Attribute global(String("global value"));
+      ASF::Attribute stream1(String("stream value"));
+      stream1.setStream(1);
+      ASF::Attribute stream1Lang2(String("localized value"));
+      stream1Lang2.setStream(1);
+      stream1Lang2.setLanguage(2);
+      tag->setAttribute("WM/Title", ASF::AttributeList()
+        .append(global).append(stream1).append(stream1Lang2));
+      tag->setAttribute("WM/Other", String("untouched"));
+
+      // Remove just one version; the other descriptors survive with their
+      // contents and types.
+      CPPUNIT_ASSERT(tag->removeItem("WM/Title", 1, 2));
+      CPPUNIT_ASSERT_EQUAL(2u, tag->attribute("WM/Title").size());
+      CPPUNIT_ASSERT(tag->attribute("WM/Title", 1, 2).isEmpty());
+      CPPUNIT_ASSERT_EQUAL(1u, tag->attribute("WM/Title", 0, 0).size());
+      CPPUNIT_ASSERT_EQUAL(1u, tag->attribute("WM/Title", 1, 0).size());
+      CPPUNIT_ASSERT_EQUAL(String("untouched"),
+                           tag->attribute("WM/Other").front().toString());
+
+      // Failed removals change nothing.
+      CPPUNIT_ASSERT(!tag->removeItem("WM/Title", 1, 2));
+      CPPUNIT_ASSERT(!tag->removeItem("WM/Missing", 0, 0));
+      CPPUNIT_ASSERT(!tag->removeItem("WM/Title", -1, 0));
+      CPPUNIT_ASSERT_EQUAL(2u, tag->attribute("WM/Title").size());
+
+      // An ambiguous match must not remove anything.
+      ASF::Attribute duplicate(String("another stream value"));
+      duplicate.setStream(1);
+      tag->addAttribute("WM/Title", duplicate);
+      CPPUNIT_ASSERT(!tag->removeItem("WM/Title", 1, 0));
+      CPPUNIT_ASSERT_EQUAL(3u, tag->attribute("WM/Title").size());
+
+      // Resolve the ambiguity again, then the uniquely identified
+      // descriptors can be removed one by one.
+      ASF::AttributeList &attrs = tag->attributeListMap()["WM/Title"];
+      attrs.erase(--attrs.end());
+      CPPUNIT_ASSERT(tag->removeItem("WM/Title", 1, 0));
+      CPPUNIT_ASSERT(tag->removeItem("WM/Title", 0, 0));
+      CPPUNIT_ASSERT(!tag->contains("WM/Title"));
+      CPPUNIT_ASSERT(tag->contains("WM/Other"));
+
+      f.save();
+    }
+    {
+      const ASF::File f(copy.fileName().c_str());
+      const ASF::Tag *tag = f.tag();
+      CPPUNIT_ASSERT(!tag->contains("WM/Title"));
+      CPPUNIT_ASSERT(tag->contains("WM/Other"));
+      CPPUNIT_ASSERT_EQUAL(String("untouched"),
+                           tag->attribute("WM/Other").front().toString());
     }
   }
 

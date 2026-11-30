@@ -191,9 +191,57 @@ void ASF::Tag::removeItem(const String &key)
   d->attributeListMap.erase(key);
 }
 
+bool ASF::Tag::removeItem(const String &name, int stream, int language)
+{
+  if(stream < 0 || language < 0)
+    return false;
+
+  const auto mapIt = d->attributeListMap.find(name);
+  if(mapIt == d->attributeListMap.end())
+    return false;
+
+  AttributeList &attributes = mapIt->second;
+  typename AttributeList::Iterator matchIt = attributes.end();
+  unsigned int matchCount = 0;
+  for(auto it = attributes.begin(); it != attributes.end(); ++it) {
+    if(it->stream() == stream && it->language() == language) {
+      matchIt = it;
+      ++matchCount;
+    }
+  }
+
+  // Only a uniquely identified descriptor may be removed; otherwise leave the
+  // whole tag untouched.
+  if(matchCount != 1)
+    return false;
+
+  attributes.erase(matchIt);
+  if(attributes.isEmpty())
+    d->attributeListMap.erase(mapIt);
+  return true;
+}
+
 ASF::AttributeList ASF::Tag::attribute(const String &name) const
 {
   return d->attributeListMap[name];
+}
+
+ASF::AttributeList ASF::Tag::attribute(const String &name, int stream,
+                                       int language) const
+{
+  AttributeList result;
+  if(stream < 0 || language < 0)
+    return result;
+
+  const auto it = d->attributeListMap.find(name);
+  if(it == d->attributeListMap.end())
+    return result;
+
+  for(const Attribute &attribute : it->second) {
+    if(attribute.stream() == stream && attribute.language() == language)
+      result.append(attribute);
+  }
+  return result;
 }
 
 void ASF::Tag::setAttribute(const String &name, const Attribute &attribute)
@@ -206,6 +254,39 @@ void ASF::Tag::setAttribute(const String &name, const Attribute &attribute)
 void ASF::Tag::setAttribute(const String &name, const AttributeList &values)
 {
   d->attributeListMap.insert(name, values);
+}
+
+bool ASF::Tag::setAttribute(const String &name, int stream, int language,
+                            const Attribute &attribute)
+{
+  if(stream < 0 || language < 0)
+    return false;
+
+  const auto mapIt = d->attributeListMap.find(name);
+  if(mapIt == d->attributeListMap.end())
+    return false;
+
+  AttributeList &attributes = mapIt->second;
+  typename AttributeList::Iterator matchIt = attributes.end();
+  unsigned int matchCount = 0;
+  for(auto it = attributes.begin(); it != attributes.end(); ++it) {
+    if(it->stream() == stream && it->language() == language) {
+      matchIt = it;
+      ++matchCount;
+    }
+  }
+
+  // Fail without modifying anything unless the coordinates identify a unique
+  // descriptor, so a failed selection never changes the other descriptors.
+  if(matchCount != 1)
+    return false;
+
+  // Keep the replacement associated with the same audio stream and language.
+  Attribute replacement = attribute;
+  replacement.setStream(stream);
+  replacement.setLanguage(language);
+  *matchIt = replacement;
+  return true;
 }
 
 void ASF::Tag::addAttribute(const String &name, const Attribute &attribute)
