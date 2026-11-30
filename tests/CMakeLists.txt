@@ -92,6 +92,7 @@ SET(test_runner_SRCS
   test_id3v1.cpp
   test_id3v2.cpp
   test_id3v2framefactory.cpp
+  test_synchronizedlyrics.cpp
   test_sizes.cpp
   test_versionnumber.cpp
 )
