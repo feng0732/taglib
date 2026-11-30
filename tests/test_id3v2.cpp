@@ -26,6 +26,7 @@
 #include <string>
 #include <utility>
 #include <cassert>
+#include <limits>
 
 #include "tpropertymap.h"
 #include "tfilestream.h"
@@ -92,6 +93,12 @@ class TestID3v2 : public CppUnit::TestFixture
   CPPUNIT_TEST(testParsePOPMWithoutCounter);
   CPPUNIT_TEST(testRenderPOPM);
   CPPUNIT_TEST(testPOPMFromFile);
+  CPPUNIT_TEST(testParsePOPMLargeCounter);
+  CPPUNIT_TEST(testPOPMCounters64);
+  CPPUNIT_TEST(testPOPMCounterSaturation);
+  CPPUNIT_TEST(testPOPMEditCounterByEmail);
+  CPPUNIT_TEST(testPOPMEditCounterByEmailNotFound);
+  CPPUNIT_TEST(testPOPMFromFileLargeCounter);
   CPPUNIT_TEST(testParseRelativeVolumeFrame);
   CPPUNIT_TEST(testRenderRelativeVolumeFrame);
   CPPUNIT_TEST(testParseUniqueFileIdentifierFrame);
@@ -430,6 +437,7 @@ public:
     CPPUNIT_ASSERT_EQUAL(String("email@example.com"), f.email());
     CPPUNIT_ASSERT_EQUAL(2, f.rating());
     CPPUNIT_ASSERT_EQUAL(static_cast<unsigned int>(0), f.counter());
+    CPPUNIT_ASSERT_EQUAL(static_cast<unsigned long long>(0), f.counter64());
   }
 
   void testRenderPOPM()
@@ -477,6 +485,253 @@ public:
       MPEG::File bar(newname.c_str());
       CPPUNIT_ASSERT_EQUAL(String("email@example.com"), dynamic_cast<ID3v2::PopularimeterFrame *>(bar.ID3v2Tag()->frameList("POPM").front())->email());
       CPPUNIT_ASSERT_EQUAL(200, dynamic_cast<ID3v2::PopularimeterFrame *>(bar.ID3v2Tag()->frameList("POPM").front())->rating());
+    }
+  }
+
+  // A counter wider than four bytes, as written by players which increase
+  // the counter to more than 32 bits, is read without loss.  The fixed
+  // width accessor saturates instead of truncating.
+  void testParsePOPMLargeCounter()
+  {
+    ID3v2::PopularimeterFrame f(ByteVector("POPM"
+                                           "\x00\x00\x00\x18"
+                                           "\x00\x00"
+                                           "email@example.com\x00"
+                                           "\x05"
+                                           "\x01\x00\x00\x00\x00", 34));
+    CPPUNIT_ASSERT_EQUAL(String("email@example.com"), f.email());
+    CPPUNIT_ASSERT_EQUAL(5, f.rating());
+    CPPUNIT_ASSERT_EQUAL(static_cast<unsigned long long>(0x100000000ULL), f.counter64());
+    CPPUNIT_ASSERT_EQUAL(std::numeric_limits<unsigned int>::max(), f.counter());
+
+    // Rendering an unmodified frame keeps the counter bytes as they are.
+    CPPUNIT_ASSERT_EQUAL(
+      ByteVector("POPM"
+                 "\x00\x00\x00\x18"
+                 "\x00\x00"
+                 "email@example.com\x00"
+                 "\x05"
+                 "\x01\x00\x00\x00\x00", 34),
+      f.render());
+  }
+
+  // Counters at and above the 32-bit limit are rendered with as many bytes
+  // as needed and read back with their exact value.
+  void testPOPMCounters64()
+  {
+    {
+      ID3v2::PopularimeterFrame f;
+      f.setEmail("email@example.com");
+      f.setRating(1);
+      f.setCounter64(0xFFFFFFFFULL);
+      CPPUNIT_ASSERT_EQUAL(0xFFFFFFFFULL, f.counter64());
+      CPPUNIT_ASSERT_EQUAL(std::numeric_limits<unsigned int>::max(), f.counter());
+      CPPUNIT_ASSERT_EQUAL(
+        ByteVector("POPM"
+                   "\x00\x00\x00\x17"
+                   "\x00\x00"
+                   "email@example.com\x00"
+                   "\x01"
+                   "\xFF\xFF\xFF\xFF", 33),
+        f.render());
+    }
+    {
+      ID3v2::PopularimeterFrame f;
+      f.setEmail("email@example.com");
+      f.setRating(1);
+      f.setCounter64(0x100000000ULL);
+      CPPUNIT_ASSERT_EQUAL(
+        ByteVector("POPM"
+                   "\x00\x00\x00\x18"
+                   "\x00\x00"
+                   "email@example.com\x00"
+                   "\x01"
+                   "\x01\x00\x00\x00\x00", 34),
+        f.render());
+    }
+    {
+      ID3v2::PopularimeterFrame f;
+      f.setEmail("email@example.com");
+      f.setRating(255);
+      f.setCounter64(0x0123456789ABCDEFULL);
+      CPPUNIT_ASSERT_EQUAL(
+        ByteVector("POPM"
+                   "\x00\x00\x00\x1B"
+                   "\x00\x00"
+                   "email@example.com\x00"
+                   "\xFF"
+                   "\x01\x23\x45\x67\x89\xAB\xCD\xEF", 37),
+        f.render());
+    }
+    {
+      // A large value set with setCounter64() survives its own rendering.
+      ID3v2::PopularimeterFrame f;
+      f.setEmail("email@example.com");
+      f.setRating(3);
+      f.setCounter64(0x1122334455667788ULL);
+
+      ID3v2::PopularimeterFrame g(f.render());
+      CPPUNIT_ASSERT_EQUAL(3, g.rating());
+      CPPUNIT_ASSERT_EQUAL(0x1122334455667788ULL, g.counter64());
+      CPPUNIT_ASSERT_EQUAL(f.render(), g.render());
+    }
+    {
+      // Editing a counter which was stored in five bytes keeps that width
+      // as long as the value needs it.
+      ID3v2::PopularimeterFrame f(ByteVector("POPM"
+                                             "\x00\x00\x00\x18"
+                                             "\x00\x00"
+                                             "email@example.com\x00"
+                                             "\x01"
+                                             "\x01\x00\x00\x00\x02", 34));
+      CPPUNIT_ASSERT_EQUAL(0x100000002ULL, f.counter64());
+      f.setCounter64(f.counter64() + 1);
+      CPPUNIT_ASSERT_EQUAL(
+        ByteVector("POPM"
+                   "\x00\x00\x00\x18"
+                   "\x00\x00"
+                   "email@example.com\x00"
+                   "\x01"
+                   "\x01\x00\x00\x00\x03", 34),
+        f.render());
+    }
+  }
+
+  // A counter which does not fit into 64 bits is reported saturated, and
+  // its original bytes are preserved when the frame is rendered again.
+  void testPOPMCounterSaturation()
+  {
+    const ByteVector data("POPM"
+                          "\x00\x00\x00\x1C"
+                          "\x00\x00"
+                          "email@example.com\x00"
+                          "\x07"
+                          "\x01\x23\x45\x67\x89\xAB\xCD\xEF\x01", 38);
+    ID3v2::PopularimeterFrame f(data);
+    CPPUNIT_ASSERT_EQUAL(7, f.rating());
+    CPPUNIT_ASSERT_EQUAL(std::numeric_limits<unsigned long long>::max(), f.counter64());
+    CPPUNIT_ASSERT_EQUAL(std::numeric_limits<unsigned int>::max(), f.counter());
+    CPPUNIT_ASSERT_EQUAL(data, f.render());
+
+    // Leading zero bytes do not limit the value; they are width, not
+    // magnitude, and are preserved as well.
+    const ByteVector padded("POPM"
+                            "\x00\x00\x00\x1C"
+                            "\x00\x00"
+                            "email@example.com\x00"
+                            "\x07"
+                            "\x00\x00\x00\x00\x00\x00\x00\x00\x03", 38);
+    ID3v2::PopularimeterFrame g(padded);
+    CPPUNIT_ASSERT_EQUAL(static_cast<unsigned long long>(3), g.counter64());
+    CPPUNIT_ASSERT_EQUAL(static_cast<unsigned int>(3), g.counter());
+    CPPUNIT_ASSERT_EQUAL(padded, g.render());
+  }
+
+  // The counter can be edited for a single rater, selected by its email
+  // address, without changing the rating or the data of other raters.
+  void testPOPMEditCounterByEmail()
+  {
+    ID3v2::Tag tag;
+
+    auto frame1 = new ID3v2::PopularimeterFrame();
+    frame1->setEmail("first@example.com");
+    frame1->setRating(200);
+    frame1->setCounter64(0x100000001ULL);
+    tag.addFrame(frame1);
+
+    auto frame2 = new ID3v2::PopularimeterFrame();
+    frame2->setEmail("second@example.com");
+    frame2->setRating(50);
+    frame2->setCounter64(0x200000002ULL);
+    tag.addFrame(frame2);
+
+    auto frame3 = new ID3v2::PopularimeterFrame();
+    frame3->setEmail("third@example.com");
+    frame3->setRating(10);
+    tag.addFrame(frame3);
+
+    CPPUNIT_ASSERT_EQUAL(frame2, ID3v2::PopularimeterFrame::findByEmail(&tag, "second@example.com"));
+    CPPUNIT_ASSERT_EQUAL(frame1, ID3v2::PopularimeterFrame::findByEmail(&tag, "first@example.com"));
+
+    auto *frame = ID3v2::PopularimeterFrame::findByEmail(&tag, "second@example.com");
+    CPPUNIT_ASSERT(frame != nullptr);
+    frame->setCounter64(frame->counter64() + 1);
+
+    CPPUNIT_ASSERT_EQUAL(50, frame->rating());
+    CPPUNIT_ASSERT_EQUAL(0x200000003ULL, frame->counter64());
+
+    // The other raters are untouched.
+    CPPUNIT_ASSERT_EQUAL(200, frame1->rating());
+    CPPUNIT_ASSERT_EQUAL(0x100000001ULL, frame1->counter64());
+    CPPUNIT_ASSERT_EQUAL(10, frame3->rating());
+    CPPUNIT_ASSERT_EQUAL(static_cast<unsigned long long>(0), frame3->counter64());
+
+    // The frame keeps the edited counter across a render and re-parse.
+    ID3v2::PopularimeterFrame reParsed(frame->render());
+    CPPUNIT_ASSERT_EQUAL(String("second@example.com"), reParsed.email());
+    CPPUNIT_ASSERT_EQUAL(50, reParsed.rating());
+    CPPUNIT_ASSERT_EQUAL(0x200000003ULL, reParsed.counter64());
+    CPPUNIT_ASSERT_EQUAL(std::numeric_limits<unsigned int>::max(), reParsed.counter());
+  }
+
+  void testPOPMEditCounterByEmailNotFound()
+  {
+    ID3v2::Tag tag;
+    auto frame = new ID3v2::PopularimeterFrame();
+    frame->setEmail("email@example.com");
+    frame->setRating(2);
+    tag.addFrame(frame);
+
+    CPPUNIT_ASSERT_EQUAL(static_cast<ID3v2::PopularimeterFrame *>(nullptr),
+                         ID3v2::PopularimeterFrame::findByEmail(&tag, "other@example.com"));
+    CPPUNIT_ASSERT_EQUAL(static_cast<ID3v2::PopularimeterFrame *>(nullptr),
+                         ID3v2::PopularimeterFrame::findByEmail(nullptr, "email@example.com"));
+  }
+
+  // A counter which does not fit into 32 bits is saved and reloaded
+  // without loss, and only the selected rater is modified.
+  void testPOPMFromFileLargeCounter()
+  {
+    ScopedFileCopy copy("xing", ".mp3");
+    string newname = copy.fileName();
+
+    auto frame1 = new ID3v2::PopularimeterFrame();
+    frame1->setEmail("first@example.com");
+    frame1->setRating(200);
+    frame1->setCounter64(0x1122334455ULL);
+
+    auto frame2 = new ID3v2::PopularimeterFrame();
+    frame2->setEmail("second@example.com");
+    frame2->setRating(50);
+    frame2->setCounter64(0x1122334456ULL);
+
+    {
+      MPEG::File foo(newname.c_str());
+      foo.ID3v2Tag()->addFrame(frame1);
+      foo.ID3v2Tag()->addFrame(frame2);
+      foo.save();
+    }
+    {
+      MPEG::File bar(newname.c_str());
+      CPPUNIT_ASSERT_EQUAL(2U, bar.ID3v2Tag()->frameList("POPM").size());
+
+      auto *target = ID3v2::PopularimeterFrame::findByEmail(bar.ID3v2Tag(), "second@example.com");
+      CPPUNIT_ASSERT(target != nullptr);
+      CPPUNIT_ASSERT_EQUAL(50, target->rating());
+      CPPUNIT_ASSERT_EQUAL(0x1122334456ULL, target->counter64());
+      target->setCounter64(target->counter64() + 1);
+      bar.save();
+    }
+    {
+      MPEG::File baz(newname.c_str());
+      auto *first = ID3v2::PopularimeterFrame::findByEmail(baz.ID3v2Tag(), "first@example.com");
+      auto *second = ID3v2::PopularimeterFrame::findByEmail(baz.ID3v2Tag(), "second@example.com");
+      CPPUNIT_ASSERT(first != nullptr);
+      CPPUNIT_ASSERT(second != nullptr);
+      CPPUNIT_ASSERT_EQUAL(200, first->rating());
+      CPPUNIT_ASSERT_EQUAL(0x1122334455ULL, first->counter64());
+      CPPUNIT_ASSERT_EQUAL(50, second->rating());
+      CPPUNIT_ASSERT_EQUAL(0x1122334457ULL, second->counter64());
     }
   }
 

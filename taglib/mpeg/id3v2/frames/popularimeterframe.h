@@ -107,16 +107,72 @@ namespace TagLib {
       /*!
        * Returns the counter.
        *
+       * The play counter is stored as a variable length unsigned integer.
+       * A counter which does not fit into an unsigned int is saturated at
+       * the largest value an unsigned int can hold.  Use counter64() to
+       * obtain the exact value in that case.
+       *
+       * \see counter64()
        * \see setCounter()
        */
       unsigned int counter() const;
 
       /*!
-       * Set the counter.
+       * Returns the counter without a 32-bit limit.
+       *
+       * A counter which does not even fit into 64 bits is saturated at the
+       * largest value an unsigned long long can hold.
        *
        * \see counter()
+       * \see setCounter64()
+       */
+      unsigned long long counter64() const;
+
+      /*!
+       * Set the counter.
+       *
+       * This replaces the complete counter value, including a previously
+       * stored larger one.  Values which do not fit into an unsigned int
+       * have to be set with setCounter64(); the parameter type makes it
+       * impossible to pass a wider value to this method.
+       *
+       * \see counter()
+       * \see setCounter64()
        */
       void setCounter(unsigned int s);
+
+      /*!
+       * Set the counter without a 32-bit limit.
+       *
+       * The value is stored losslessly and, when the frame is rendered, is
+       * written as a variable length counter using as many bytes as needed.
+       *
+       * \see counter64()
+       * \see setCounter()
+       */
+      void setCounter64(unsigned long long s);
+
+      /*!
+       * Searches for a popularimeter frame with the email address \a email
+       * in \a tag and returns a pointer to it.  If no frame with a matching
+       * email address is found, null is returned.
+       *
+       * A tag may contain more than one popularimeter frame, one for each
+       * rating service, and the email address identifies the service.  This
+       * makes it possible to edit the play counter of a single service
+       * without changing the rating or the data of the other services:
+       *
+       * \code
+       * if(auto *frame = TagLib::ID3v2::PopularimeterFrame::findByEmail(tag, "service@example.com")) {
+       *   frame->setCounter64(frame->counter64() + 1);
+       * }
+       * \endcode
+       *
+       * The email address is compared literally, as stored in the frame.
+       *
+       * \see email()
+       */
+      static PopularimeterFrame *findByEmail(const Tag *tag, const String &email);
 
     protected:
       // Reimplementations.

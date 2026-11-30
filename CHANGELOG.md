@@ -1,6 +1,8 @@
 TagLib 2.3.2 (Sep 5, 2026)
 ==========================
 
+ * MP3: Support 64-bit and variable length POPM play counters, edit them per
+   rating service.
  * MP3: Fix parsing of per-frame unsynchronized ID3v2 frames.
  * MP3: Accept iTunes ID3 frames with space padded ID3v2.2 ID.
  * MP4: More tolerant handling of `covr` atom with wrong flags.
