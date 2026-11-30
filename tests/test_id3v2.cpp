@@ -24,6 +24,7 @@
  ***************************************************************************/
 
 #include <string>
+#include <memory>
 #include <utility>
 #include <cassert>
 
@@ -141,6 +142,10 @@ class TestID3v2 : public CppUnit::TestFixture
   CPPUNIT_TEST(testParseTableOfContentsFrame);
   CPPUNIT_TEST(testRenderTableOfContentsFrame);
   CPPUNIT_TEST(testRenderTableOfContentsFrameWithManyChildren);
+  CPPUNIT_TEST(testRenameChapter);
+  CPPUNIT_TEST(testRenameChapterRejectsInvalidRequests);
+  CPPUNIT_TEST(testRenameTableOfContents);
+  CPPUNIT_TEST(testRenameChapterPersists);
   CPPUNIT_TEST(testShrinkPadding);
   CPPUNIT_TEST(testEmptyFrame);
   CPPUNIT_TEST(testSkipUnreadableFrame);
@@ -1824,6 +1829,258 @@ public:
       CPPUNIT_ASSERT_EQUAL(ByteVector("TIT2"),
                            parsed.embeddedFrameList().front()->frameID());
     }
+  }
+
+  // Populates \a tag with two chapters and a top-level table of contents
+  // which also has a nested sub-table.  Both tables refer to the chapters in
+  // a chosen order, so the renamed chapter appears in more than one place.
+  static void populateChapterTag(ID3v2::Tag *tag)
+  {
+    auto chapterA = new ID3v2::ChapterFrame("ch1", 0, 1000, 0xFFFFFFFF, 0xFFFFFFFF);
+    auto titleA = new ID3v2::TextIdentificationFrame("TIT2");
+    titleA->setText("Chapter A");
+    chapterA->addEmbeddedFrame(titleA);
+
+    auto chapterB = new ID3v2::ChapterFrame("ch2", 1000, 2000, 0xFFFFFFFF, 0xFFFFFFFF);
+    auto titleB = new ID3v2::TextIdentificationFrame("TIT2");
+    titleB->setText("Chapter B");
+    chapterB->addEmbeddedFrame(titleB);
+
+    auto subTable = new ID3v2::TableOfContentsFrame("sub");
+    subTable->addChildElement("ch2");
+    subTable->addChildElement("ch1");
+    auto subTitle = new ID3v2::TextIdentificationFrame("TIT2");
+    subTitle->setText("Part");
+    subTable->addEmbeddedFrame(subTitle);
+
+    auto topTable = new ID3v2::TableOfContentsFrame("top");
+    topTable->setIsTopLevel(true);
+    topTable->setIsOrdered(true);
+    topTable->addChildElement("ch2");
+    topTable->addChildElement("sub");
+    topTable->addChildElement("ch1");
+    auto topTitle = new ID3v2::TextIdentificationFrame("TIT2");
+    topTitle->setText("Book");
+    topTable->addEmbeddedFrame(topTitle);
+
+    tag->addFrame(chapterA);
+    tag->addFrame(chapterB);
+    tag->addFrame(subTable);
+    tag->addFrame(topTable);
+  }
+
+  static ID3v2::Tag *createChapterTag()
+  {
+    auto tag = new ID3v2::Tag;
+    populateChapterTag(tag);
+    return tag;
+  }
+
+  void testRenameChapter()
+  {
+    std::unique_ptr<ID3v2::Tag> tag(createChapterTag());
+
+    const unsigned int frameCount = tag->frameList().size();
+
+    // Renaming a chapter changes its element ID and every reference to it,
+    // keeping the playback order and the chapter's time range.
+
+    CPPUNIT_ASSERT(tag->renameChapter("ch1", "renamed"));
+
+    CPPUNIT_ASSERT(!ID3v2::ChapterFrame::findByElementID(tag.get(), "ch1"));
+    auto renamed = ID3v2::ChapterFrame::findByElementID(tag.get(), "renamed");
+    CPPUNIT_ASSERT(renamed);
+    CPPUNIT_ASSERT_EQUAL(ByteVector("renamed"), renamed->elementID());
+    CPPUNIT_ASSERT_EQUAL(0U, renamed->startTime());
+    CPPUNIT_ASSERT_EQUAL(1000U, renamed->endTime());
+    CPPUNIT_ASSERT_EQUAL(0xFFFFFFFFU, renamed->startOffset());
+    CPPUNIT_ASSERT_EQUAL(0xFFFFFFFFU, renamed->endOffset());
+    CPPUNIT_ASSERT_EQUAL(1U, renamed->embeddedFrameList("TIT2").size());
+    CPPUNIT_ASSERT_EQUAL(String("Chapter A"),
+                         renamed->embeddedFrameList("TIT2").front()->toString());
+
+    // Every table that refers to the renamed chapter follows it, here both
+    // the top-level table and the nested sub-table.
+
+    auto top = ID3v2::TableOfContentsFrame::findByElementID(tag.get(), "top");
+    CPPUNIT_ASSERT(top);
+    CPPUNIT_ASSERT_EQUAL(3U, top->entryCount());
+    CPPUNIT_ASSERT_EQUAL(ByteVector("ch2"), top->childElements()[0]);
+    CPPUNIT_ASSERT_EQUAL(ByteVector("sub"), top->childElements()[1]);
+    CPPUNIT_ASSERT_EQUAL(ByteVector("renamed"), top->childElements()[2]);
+
+    // Other chapters and all embedded descriptions are untouched, and the
+    // frame list did not change size or order.
+
+    CPPUNIT_ASSERT_EQUAL(frameCount, tag->frameList().size());
+    auto other = ID3v2::ChapterFrame::findByElementID(tag.get(), "ch2");
+    CPPUNIT_ASSERT(other);
+    CPPUNIT_ASSERT_EQUAL(1000U, other->startTime());
+    CPPUNIT_ASSERT_EQUAL(2000U, other->endTime());
+    CPPUNIT_ASSERT_EQUAL(String("Chapter B"),
+                         other->embeddedFrameList("TIT2").front()->toString());
+
+    auto sub = ID3v2::TableOfContentsFrame::findByElementID(tag.get(), "sub");
+    CPPUNIT_ASSERT(sub);
+    CPPUNIT_ASSERT_EQUAL(2U, sub->entryCount());
+    CPPUNIT_ASSERT_EQUAL(ByteVector("ch2"), sub->childElements()[0]);
+    CPPUNIT_ASSERT_EQUAL(ByteVector("renamed"), sub->childElements()[1]);
+    CPPUNIT_ASSERT_EQUAL(String("Part"),
+                         sub->embeddedFrameList("TIT2").front()->toString());
+    CPPUNIT_ASSERT_EQUAL(String("Book"),
+                         top->embeddedFrameList("TIT2").front()->toString());
+  }
+
+  void testRenameChapterRejectsInvalidRequests()
+  {
+    std::unique_ptr<ID3v2::Tag> tag(createChapterTag());
+
+    // Snapshot the identities and references of the whole tag, so that a
+    // rejected request can be shown to leave it completely unchanged.
+
+    auto snapshot = [&tag]() {
+      ByteVectorList elements;
+      for(const auto &frame : std::as_const(tag->frameList())) {
+        if(auto chapter = dynamic_cast<ID3v2::ChapterFrame *>(frame)) {
+          elements.append(ByteVector("CHAP:") + chapter->elementID());
+        }
+        else if(auto table = dynamic_cast<ID3v2::TableOfContentsFrame *>(frame)) {
+          elements.append(ByteVector("CTOC:") + table->elementID());
+          for(const auto &child : table->childElements())
+            elements.append(ByteVector("  ") + child);
+        }
+      }
+      return elements.toByteVector("|");
+    };
+
+    const ByteVector before = snapshot();
+
+    CPPUNIT_ASSERT(!tag->renameChapter("missing", "new"));        // no such element
+    CPPUNIT_ASSERT(!tag->renameChapter("ch1", ""));               // empty new ID
+    CPPUNIT_ASSERT(!tag->renameChapter("ch1", ByteVector("a\0b", 3))); // embedded null
+    CPPUNIT_ASSERT(!tag->renameChapter("ch1", "ch2"));           // ID already in use
+    CPPUNIT_ASSERT(!tag->renameChapter("top", "sub"));           // ID already in use
+    CPPUNIT_ASSERT(!tag->renameChapter("", "new"));               // empty old ID
+
+    CPPUNIT_ASSERT_EQUAL(before, snapshot());
+
+    // A table still referring to a chapter that does not exist must not be
+    // silently pointed at another chapter by taking over its ID.
+
+    auto dangling = new ID3v2::TableOfContentsFrame("dangling");
+    dangling->addChildElement("renamed");
+    tag->addFrame(dangling);
+    const ByteVector withDangling = snapshot();
+    CPPUNIT_ASSERT(!tag->renameChapter("ch1", "renamed"));
+    CPPUNIT_ASSERT_EQUAL(withDangling, snapshot());
+
+    // A chapter and a table of contents sharing the old ID is ambiguous and
+    // may not be resolved by renaming only one of them.
+
+    auto duplicate = new ID3v2::TableOfContentsFrame("ch1");
+    tag->addFrame(duplicate);
+    const ByteVector ambiguous = snapshot();
+    CPPUNIT_ASSERT(!tag->renameChapter("ch1", "new"));
+    CPPUNIT_ASSERT_EQUAL(ambiguous, snapshot());
+
+    // Renaming to the same ID is a successful no-op.
+
+    CPPUNIT_ASSERT(tag->renameChapter("ch2", "ch2"));
+    CPPUNIT_ASSERT_EQUAL(ambiguous, snapshot());
+  }
+
+  void testRenameTableOfContents()
+  {
+    std::unique_ptr<ID3v2::Tag> tag(createChapterTag());
+
+    // Renaming a shared sub-table updates the reference in every parent
+    // table, including the top-level table, and keeps the child list of the
+    // renamed table itself.
+
+    CPPUNIT_ASSERT(tag->renameChapter("sub", "part"));
+
+    CPPUNIT_ASSERT(!ID3v2::TableOfContentsFrame::findByElementID(tag.get(), "sub"));
+    auto part = ID3v2::TableOfContentsFrame::findByElementID(tag.get(), "part");
+    CPPUNIT_ASSERT(part);
+    CPPUNIT_ASSERT_EQUAL(2U, part->entryCount());
+    CPPUNIT_ASSERT_EQUAL(ByteVector("ch2"), part->childElements()[0]);
+    CPPUNIT_ASSERT_EQUAL(ByteVector("ch1"), part->childElements()[1]);
+    CPPUNIT_ASSERT_EQUAL(String("Part"),
+                         part->embeddedFrameList("TIT2").front()->toString());
+
+    auto top = ID3v2::TableOfContentsFrame::findTopLevel(tag.get());
+    CPPUNIT_ASSERT(top);
+    CPPUNIT_ASSERT_EQUAL(ByteVector("top"), top->elementID());
+    CPPUNIT_ASSERT_EQUAL(ByteVector("ch2"), top->childElements()[0]);
+    CPPUNIT_ASSERT_EQUAL(ByteVector("part"), top->childElements()[1]);
+    CPPUNIT_ASSERT_EQUAL(ByteVector("ch1"), top->childElements()[2]);
+
+    // A table referred to by several parents is updated in all of them.  The
+    // extra parent is not top-level, so it is only found by its element ID.
+
+    auto secondParent = new ID3v2::TableOfContentsFrame("alt");
+    secondParent->addChildElement("part");
+    secondParent->addChildElement("ch1");
+    tag->addFrame(secondParent);
+    CPPUNIT_ASSERT(tag->renameChapter("part", "section"));
+
+    CPPUNIT_ASSERT_EQUAL(ByteVector("section"), top->childElements()[1]);
+    auto alt = ID3v2::TableOfContentsFrame::findByElementID(tag.get(), "alt");
+    CPPUNIT_ASSERT(alt);
+    CPPUNIT_ASSERT_EQUAL(ByteVector("section"), alt->childElements()[0]);
+    CPPUNIT_ASSERT_EQUAL(ByteVector("ch1"), alt->childElements()[1]);
+    CPPUNIT_ASSERT_EQUAL(ByteVector("section"), top->childElements()[1]);
+  }
+
+  void testRenameChapterPersists()
+  {
+    ScopedFileCopy copy("xing", ".mp3");
+
+    {
+      MPEG::File f(copy.fileName().c_str());
+      populateChapterTag(f.ID3v2Tag(true));
+      CPPUNIT_ASSERT(f.ID3v2Tag()->renameChapter("ch1", "renamed"));
+      f.save(MPEG::File::ID3v2, File::StripOthers);
+    }
+
+    // After writing and re-reading, the top-level table and the shared
+    // sub-table still find the original chapter content.
+
+    MPEG::File f(copy.fileName().c_str());
+    CPPUNIT_ASSERT(f.hasID3v2Tag());
+    ID3v2::Tag *tag = f.ID3v2Tag();
+
+    CPPUNIT_ASSERT(!ID3v2::ChapterFrame::findByElementID(tag, "ch1"));
+    auto renamed = ID3v2::ChapterFrame::findByElementID(tag, "renamed");
+    CPPUNIT_ASSERT(renamed);
+    CPPUNIT_ASSERT_EQUAL(0U, renamed->startTime());
+    CPPUNIT_ASSERT_EQUAL(1000U, renamed->endTime());
+    CPPUNIT_ASSERT_EQUAL(String("Chapter A"),
+                         renamed->embeddedFrameList("TIT2").front()->toString());
+
+    auto top = ID3v2::TableOfContentsFrame::findTopLevel(tag);
+    CPPUNIT_ASSERT(top);
+    CPPUNIT_ASSERT_EQUAL(3U, top->entryCount());
+    CPPUNIT_ASSERT_EQUAL(ByteVector("ch2"), top->childElements()[0]);
+    CPPUNIT_ASSERT_EQUAL(ByteVector("sub"), top->childElements()[1]);
+    CPPUNIT_ASSERT_EQUAL(ByteVector("renamed"), top->childElements()[2]);
+    CPPUNIT_ASSERT_EQUAL(String("Book"),
+                         top->embeddedFrameList("TIT2").front()->toString());
+
+    auto sub = ID3v2::TableOfContentsFrame::findByElementID(tag, "sub");
+    CPPUNIT_ASSERT(sub);
+    CPPUNIT_ASSERT_EQUAL(2U, sub->entryCount());
+    CPPUNIT_ASSERT_EQUAL(ByteVector("ch2"), sub->childElements()[0]);
+    CPPUNIT_ASSERT_EQUAL(ByteVector("renamed"), sub->childElements()[1]);
+
+    // The unchanged chapter keeps its own time range and description.
+
+    auto other = ID3v2::ChapterFrame::findByElementID(tag, "ch2");
+    CPPUNIT_ASSERT(other);
+    CPPUNIT_ASSERT_EQUAL(1000U, other->startTime());
+    CPPUNIT_ASSERT_EQUAL(2000U, other->endTime());
+    CPPUNIT_ASSERT_EQUAL(String("Chapter B"),
+                         other->embeddedFrameList("TIT2").front()->toString());
   }
 
   void testShrinkPadding()

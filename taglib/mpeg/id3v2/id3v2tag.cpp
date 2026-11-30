@@ -45,6 +45,8 @@
 #include "frames/uniquefileidentifierframe.h"
 #include "frames/unsynchronizedlyricsframe.h"
 #include "frames/unknownframe.h"
+#include "frames/chapterframe.h"
+#include "frames/tableofcontentsframe.h"
 
 using namespace TagLib;
 using namespace ID3v2;
@@ -130,6 +132,57 @@ namespace
 
     return std::none_of(data.begin() + offset, data.begin() + offset + idSize,
       [](auto c) { return (c < 'A' || c > 'Z') && (c < '0' || c > '9'); });
+  }
+
+  /*!
+   * Returns \a elementID without trailing null bytes.  Element IDs are null
+   * terminated, so a caller may pass the terminator explicitly; the meaning
+   * of the ID is the same with or without it.
+   */
+  ByteVector withoutElementIDTerminator(const ByteVector &elementID)
+  {
+    unsigned int size = elementID.size();
+    while(size > 0 && elementID[size - 1] == '\0')
+      --size;
+    return elementID.mid(0, size);
+  }
+
+  /*!
+   * Returns the element ID of the chapter or table of contents \a frame,
+   * without a trailing null terminator.  Returns an empty vector for any
+   * other frame kind.
+   */
+  ByteVector chapterElementID(const ID3v2::Frame *frame)
+  {
+    if(const auto chapter = dynamic_cast<const ID3v2::ChapterFrame *>(frame))
+      return withoutElementIDTerminator(chapter->elementID());
+    if(const auto table = dynamic_cast<const ID3v2::TableOfContentsFrame *>(frame))
+      return withoutElementIDTerminator(table->elementID());
+    return ByteVector();
+  }
+
+  /*!
+   * Whether the element ID list of \a table contains \a elementID, ignoring
+   * a null terminator that may have been kept in the stored entry.
+   */
+  bool tableRefersTo(const ID3v2::TableOfContentsFrame *table,
+                     const ByteVector &elementID)
+  {
+    const ByteVectorList children = table->childElements();
+    return std::any_of(children.begin(), children.end(),
+                       [&elementID](const ByteVector &child) {
+                         return withoutElementIDTerminator(child) == elementID;
+                       });
+  }
+
+  /*!
+   * Whether \a elementID can be stored as an element ID.  Element IDs are
+   * null terminated Latin-1 strings, so an empty ID or one containing a null
+   * byte cannot be represented without changing its meaning.
+   */
+  bool isValidElementID(const ByteVector &elementID)
+  {
+    return !elementID.isEmpty() && elementID.find('\0') < 0;
   }
 }  // namespace
 
@@ -424,6 +477,96 @@ void ID3v2::Tag::removeFrames(const ByteVector &id)
   const FrameList frames = d->frameListMap[id];
   for(const auto &frame : frames)
     removeFrame(frame, true);
+}
+
+bool ID3v2::Tag::renameChapter(const ByteVector &oldElementID,
+                               const ByteVector &newElementID)
+{
+  // Element IDs are null terminated, so accept an explicitly terminated ID
+  // and compare only its meaningful bytes.
+
+  const ByteVector oldID = withoutElementIDTerminator(oldElementID);
+  const ByteVector newID = withoutElementIDTerminator(newElementID);
+
+  // Validate the requested identity before changing anything, so that a
+  // request which cannot be represented leaves the tag untouched.
+
+  if(!isValidElementID(oldID) || !isValidElementID(newID))
+    return false;
+
+  // Exactly one CHAP or CTOC frame must carry the old element ID, and the new
+  // ID must not already be in use by another chapter or table of contents.
+
+  Frame *target = nullptr;
+  unsigned int targetCount = 0;
+  for(const auto &frame : std::as_const(d->frameList)) {
+    // Normalize the stored ID as well: a frame built by a caller may carry an
+    // explicit terminator, which is not part of the identity.
+    const ByteVector elementID = withoutElementIDTerminator(chapterElementID(frame));
+    if(elementID.isEmpty())
+      continue;
+    if(elementID == oldID) {
+      target = frame;
+      ++targetCount;
+    }
+    else if(elementID == newID) {
+      return false;
+    }
+  }
+
+  if(targetCount != 1)
+    return false;
+
+  if(oldID == newID)
+    return true;
+
+  // The new ID must not be referenced by a table of contents either.  Such a
+  // reference would not point at any chapter before the edit; silently
+  // pointing it at the renamed chapter would change the meaning of that
+  // table, so the request is rejected instead.
+  //
+  // The frame list map is looked up without operator[] so that a rejected
+  // request does not add an entry to it.
+
+  const FrameList tablesOfContents = d->frameListMap.value("CTOC");
+  for(const auto &frame : std::as_const(tablesOfContents)) {
+    const auto table = dynamic_cast<ID3v2::TableOfContentsFrame *>(frame);
+    if(table && tableRefersTo(table, newID))
+      return false;
+  }
+
+  // Collect the tables of contents which refer to the renamed element, so
+  // that the reference is updated in every one of them, including tables
+  // shared by several parents.  This is done before modifying the target, so
+  // that the old ID is still visible on the target.
+
+  List<ID3v2::TableOfContentsFrame *> referringTables;
+  for(const auto &frame : std::as_const(tablesOfContents)) {
+    const auto table = dynamic_cast<ID3v2::TableOfContentsFrame *>(frame);
+    if(table && tableRefersTo(table, oldID))
+      referringTables.append(table);
+  }
+
+  // Apply the rename as a single edit: the identity of the frame and all of
+  // its references now change together.  The frame keeps its position in the
+  // frame list, its child entries, its embedded frames and, for chapters,
+  // its time range.
+
+  if(auto chapter = dynamic_cast<ID3v2::ChapterFrame *>(target))
+    chapter->setElementID(newID);
+  else
+    static_cast<ID3v2::TableOfContentsFrame *>(target)->setElementID(newID);
+
+  for(const auto &table : std::as_const(referringTables)) {
+    ByteVectorList children = table->childElements();
+    for(auto &child : children) {
+      if(withoutElementIDTerminator(child) == oldID)
+        child = newID;
+    }
+    table->setChildElements(children);
+  }
+
+  return true;
 }
 
 PropertyMap ID3v2::Tag::properties() const

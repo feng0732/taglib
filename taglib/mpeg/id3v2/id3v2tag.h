@@ -282,6 +282,45 @@ namespace TagLib {
       void removeFrames(const ByteVector &id);
 
       /*!
+       * Renames the chapter or table of contents whose element ID is
+       * \a oldElementID to \a newElementID.
+       *
+       * Chapters (CHAP frames) and tables of contents (CTOC frames) are
+       * identified by their element ID.  Other frames refer to them by that
+       * ID: a CTOC frame lists the element IDs of its child chapters and
+       * sub-tables in childElements().  Renaming therefore updates the
+       * identity of the matching frame and every reference to it, so that
+       * the playback order of the table of contents and the time ranges
+       * stored in the renamed chapter keep their meaning.
+       *
+       * The rename is applied as a single complete edit.  The frame
+       * identified by \a oldElementID must exist exactly once in the tag,
+       * \a newElementID must not be empty, must not contain a null byte
+       * (element IDs are null terminated Latin-1 strings) and must not be
+       * used by another CHAP or CTOC frame or referenced as a child by any
+       * table of contents.  A trailing null byte in either argument is
+       * ignored, so an ID may be passed with its terminator.  If one of these
+       * conditions does not hold, or if no frame matches, \c false is
+       * returned and the tag is left completely unchanged.
+       *
+       * The references to the renamed element are updated in every table of
+       * contents which lists it, whether the table is top-level, nested or
+       * shared by several parents.  The entries of the renamed table itself,
+       * the embedded frames of all frames, and the identity, time range and
+       * order of all other chapters and tables are preserved.  The renamed
+       * frame remains reachable through ChapterFrame::findByElementID() or
+       * TableOfContentsFrame::findByElementID() with the new element ID.
+       *
+       * \return \c true if the chapter or table of contents was renamed or
+       * already carried \a newElementID; \c false otherwise.
+       *
+       * \see ChapterFrame::elementID(), TableOfContentsFrame::elementID(),
+       * TableOfContentsFrame::childElements()
+       */
+      bool renameChapter(const ByteVector &oldElementID,
+                         const ByteVector &newElementID);
+
+      /*!
        * Implements the unified property interface -- export function.
        * This function does some work to translate the hard-specified ID3v2
        * frame types into a free-form string-to-stringlist PropertyMap:
